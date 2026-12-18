@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute"
 	"github.com/hashicorp/nomad-autoscaler/sdk/helper/ptr"
@@ -44,14 +45,13 @@ func (t *TargetPlugin) setupAzureClient(config map[string]string) error {
 	subscriptionID := argsOrEnv(config, configKeySubscriptionID, "ARM_SUBSCRIPTION_ID")
 	secretKey := argsOrEnv(config, configKeySecretKey, "ARM_CLIENT_SECRET")
 
-	if tenantID == "" || clientID == "" || subscriptionID == "" || secretKey == "" {
-		return fmt.Errorf("missing required Azure configuration: tenant_id, client_id, subscription_id, and secret_access_key are required")
+	if subscriptionID == "" {
+		return fmt.Errorf("missing required Azure configuration: subscription_id is required")
 	}
 
-	// Create a new Azure client secret credential using the provided configuration.
-	cred, err := azidentity.NewClientSecretCredential(tenantID, clientID, secretKey, nil)
+	cred, err := azureCredential(tenantID, clientID, secretKey)
 	if err != nil {
-		return fmt.Errorf("failed to create Azure client secret credential: %w", err)
+		return err
 	}
 
 	vm, err := armcompute.NewVirtualMachinesClient(subscriptionID, cred, nil)
@@ -73,6 +73,32 @@ func (t *TargetPlugin) setupAzureClient(config map[string]string) error {
 	t.vmssVMs = vmssVMs
 
 	return nil
+}
+
+// azureCredential uses a client secret when supplied, otherwise the VM's managed identity.
+func azureCredential(tenantID, clientID, secretKey string) (azcore.TokenCredential, error) {
+	if secretKey != "" {
+		if tenantID == "" || clientID == "" {
+			return nil, fmt.Errorf("tenant_id and client_id are required with secret_access_key")
+		}
+		cred, err := azidentity.NewClientSecretCredential(tenantID, clientID, secretKey, nil)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Azure client secret credential: %w", err)
+		}
+		return cred, nil
+	}
+	if clientID == "" {
+		clientID = os.Getenv("AZURE_CLIENT_ID")
+	}
+	options := &azidentity.ManagedIdentityCredentialOptions{}
+	if clientID != "" {
+		options.ID = azidentity.ClientID(clientID)
+	}
+	cred, err := azidentity.NewManagedIdentityCredential(options)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Azure managed identity credential: %w", err)
+	}
+	return cred, nil
 }
 
 // scaleOut updates the Scale Set desired count to match what the

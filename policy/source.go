@@ -93,4 +93,9 @@ func HandleSourceError(name SourceName, err error, errCha chan<- error) {
 type IDMessage struct {
 	IDs    map[PolicyID]bool
 	Source SourceName
+
+	// Partial indicates that IDs only holds some of the policies of the source,
+	// so policies missing from it must not be considered removed. Sources always
+	// send full listings, the policy manager sets it when retrying a policy.
+	Partial bool
 }

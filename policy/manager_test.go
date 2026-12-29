@@ -6,8 +6,10 @@ package policy
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	hclog "github.com/hashicorp/go-hclog"
@@ -664,6 +666,7 @@ func TestProcessMessageAndUpdateHandlers_RetriesTransientSourceError(t *testing.
 	case msg := <-testedManager.policyIDsCh:
 		must.Eq(t, map[PolicyID]bool{"policy1": true}, msg.IDs)
 		must.Eq(t, SourceName("mock-source"), msg.Source)
+		must.True(t, msg.Partial)
 	case <-time.After(DefaultRetryDelay + time.Second):
 		t.Fatal("expected retry message for transient source error")
 	}
@@ -704,4 +707,197 @@ func TestProcessMessageAndUpdateHandlers_RecreatesMissingHandlerForUnchangedPoli
 	must.Eq(t, 1, ms.getCallsCounter())
 	must.Eq(t, 1, testedManager.getHandlersNumPerSource("mock-source"))
 	must.NotNil(t, testedManager.handlers["mock-source"][policy1.ID])
+}
+
+// flakyTargetController returns a retryable error on the first Status call for
+// the target whose "name" config value is failFor, and is healthy otherwise.
+type flakyTargetController struct {
+	mockTargetController
+	failFor string
+
+	failLock sync.Mutex
+	failed   bool
+}
+
+func (f *flakyTargetController) Status(config map[string]string) (*sdk.TargetStatus, error) {
+	f.failLock.Lock()
+	defer f.failLock.Unlock()
+
+	if config["name"] == f.failFor && !f.failed {
+		f.failed = true
+		return nil, errRetryable
+	}
+	return &sdk.TargetStatus{Ready: true, Count: 1, Meta: map[string]string{}}, nil
+}
+
+type flakyTargetGetter struct {
+	controller targetpkg.Controller
+}
+
+func (f *flakyTargetGetter) GetTargetController(*sdk.ScalingPolicyTarget) (targetpkg.Controller, error) {
+	return f.controller, nil
+}
+
+// newRetryTestManager returns a manager, and its source, with one valid policy
+// per ID. The first attempt to start a handler for failFor fails with a
+// retryable error.
+func newRetryTestManager(failFor PolicyID, ids ...PolicyID) (*Manager, *mockSource) {
+	ms := &mockSource{
+		name:          "mock-source",
+		countLock:     &sync.Mutex{},
+		latestVersion: map[PolicyID]*sdk.ScalingPolicy{},
+	}
+	for _, id := range ids {
+		ms.latestVersion[id] = &sdk.ScalingPolicy{
+			ID:      id,
+			Type:    sdk.ScalingPolicyTypeCluster,
+			Enabled: true,
+			Checks: []*sdk.ScalingPolicyCheck{{
+				Name:     "check",
+				Strategy: &sdk.ScalingPolicyStrategy{Name: "strategy"},
+			}},
+			Target: &sdk.ScalingPolicyTarget{
+				Name:   "testTarget",
+				Config: map[string]string{"name": id},
+			},
+			EvaluationInterval: 5 * time.Minute,
+		}
+	}
+
+	return &Manager{
+		log:            hclog.NewNullLogger(),
+		handlers:       map[SourceName]map[PolicyID]*handlerTracker{},
+		policySources:  map[SourceName]Source{ms.name: ms},
+		policyIDsCh:    make(chan IDMessage, 2),
+		policyIDsErrCh: make(chan error, 2),
+		targetGetter: &flakyTargetGetter{
+			controller: &flakyTargetController{failFor: failFor},
+		},
+		pluginManager: &MockDependencyGetter{},
+	}, ms
+}
+
+// getHandlerTrackers returns a copy of the handler trackers of a source.
+func getHandlerTrackers(m *Manager, source SourceName) map[PolicyID]*handlerTracker {
+	m.handlersLock.RLock()
+	defer m.handlersLock.RUnlock()
+
+	return maps.Clone(m.handlers[source])
+}
+
+func TestMonitorPolicies_RetryKeepsOtherHandlers(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		m, ms := newRetryTestManager("policy2", "policy1", "policy2", "policy3")
+		go m.monitorPolicies(t.Context())
+
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": true, "policy2": true, "policy3": true},
+			Source: ms.name,
+		}
+		synctest.Wait()
+
+		before := getHandlerTrackers(m, ms.name)
+		must.MapContainsKeys(t, before, []PolicyID{"policy1", "policy3"})
+		must.MapNotContainsKey(t, before, "policy2")
+
+		time.Sleep(DefaultRetryDelay + time.Second)
+		synctest.Wait()
+
+		after := getHandlerTrackers(m, ms.name)
+		must.MapLen(t, 3, after)
+		must.NotNil(t, after["policy2"])
+
+		// The other handlers must be the original ones, not new ones.
+		must.True(t, before["policy1"] == after["policy1"])
+		must.True(t, before["policy3"] == after["policy3"])
+	})
+}
+
+func TestMonitorPolicies_FullListingStopsRemovedPolicy(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		m, ms := newRetryTestManager("", "policy1", "policy2", "policy3")
+		go m.monitorPolicies(t.Context())
+
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": true, "policy2": true, "policy3": true},
+			Source: ms.name,
+		}
+		synctest.Wait()
+		must.MapLen(t, 3, getHandlerTrackers(m, ms.name))
+
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": false, "policy3": false},
+			Source: ms.name,
+		}
+		synctest.Wait()
+
+		handlers := getHandlerTrackers(m, ms.name)
+		must.MapLen(t, 2, handlers)
+		must.MapNotContainsKey(t, handlers, "policy2")
+	})
+}
+
+func TestMonitorPolicies_RetryIgnoresRemovedPolicy(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		m, ms := newRetryTestManager("policy2", "policy1", "policy2", "policy3")
+		go m.monitorPolicies(t.Context())
+
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": true, "policy2": true, "policy3": true},
+			Source: ms.name,
+		}
+		synctest.Wait()
+
+		// policy2 is dropped from the listing while its retry is pending. The
+		// source can still return it, as happens for disabled policies.
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": false, "policy3": false},
+			Source: ms.name,
+		}
+		time.Sleep(DefaultRetryDelay + time.Second)
+		synctest.Wait()
+
+		handlers := getHandlerTrackers(m, ms.name)
+		must.MapLen(t, 2, handlers)
+		must.MapNotContainsKey(t, handlers, "policy2")
+	})
+}
+
+func TestMonitorPolicies_RetryDeliversUpdateToExistingHandler(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		m, ms := newRetryTestManager("", "policy1", "policy2")
+		updates := make(chan *sdk.ScalingPolicy, 1)
+		m.handlers[ms.name] = map[PolicyID]*handlerTracker{
+			"policy1": {updates: make(chan *sdk.ScalingPolicy, 1), cancel: func() {}},
+			"policy2": {updates: updates, cancel: func() {}},
+		}
+		ms.err = errRetryable
+		go m.monitorPolicies(t.Context())
+
+		// The source fails while fetching the new version of policy2.
+		m.policyIDsCh <- IDMessage{
+			IDs:    map[PolicyID]bool{"policy1": false, "policy2": true},
+			Source: ms.name,
+		}
+		synctest.Wait()
+		must.Eq(t, 0, len(updates))
+
+		ms.countLock.Lock()
+		ms.err = nil
+		ms.countLock.Unlock()
+		time.Sleep(DefaultRetryDelay + time.Second)
+		synctest.Wait()
+
+		must.Eq(t, 1, len(updates))
+		must.Eq(t, "policy2", (<-updates).ID)
+		must.MapLen(t, 2, getHandlerTrackers(m, ms.name))
+	})
 }

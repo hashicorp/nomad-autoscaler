@@ -4,7 +4,7 @@ IMPROVEMENTS:
 * build: Updated to Go 1.27.2 [[GH-1359](https://github.com/hashicorp/nomad-autoscaler/pull/1359)]
 
 BUG FIXES:
-* policy: Fixed a bug where retrying a policy after a transient error stopped the handlers of all other policies from the same source. [[GH-XXXX](https://github.com/hashicorp/nomad-autoscaler/pull/XXXX)]
+* policy: Fixed a bug where retrying a policy after a transient error stopped the handlers of all other policies from the same source. [[GH-1380](https://github.com/hashicorp/nomad-autoscaler/pull/1380)]
 
 ## 0.6.0 (September 28, 2026)
 

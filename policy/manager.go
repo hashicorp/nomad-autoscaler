@@ -148,6 +148,9 @@ func (m *Manager) Run(ctx context.Context, evalCh chan<- *sdk.ScalingEvaluation)
 func (m *Manager) monitorPolicies(ctx context.Context) {
 	defer m.stopHandlers()
 
+	// listed holds the policy IDs in the latest full listing of each source.
+	listed := make(map[SourceName]map[PolicyID]bool)
+
 	m.log.Trace(" starting to monitor policies")
 	for {
 		select {
@@ -163,7 +166,21 @@ func (m *Manager) monitorPolicies(ctx context.Context) {
 
 		case message := <-m.policyIDsCh:
 			m.log.Trace("received policy IDs listing",
-				"num", len(message.IDs), "policy_source", message.Source)
+				"num", len(message.IDs), "policy_source", message.Source,
+				"partial", message.Partial)
+
+			if message.Partial {
+				// A partial message says nothing about the policies missing from
+				// it, so keep their handlers. Ignore the policies that have been
+				// removed from the source since the message was scheduled.
+				maps.DeleteFunc(message.IDs, func(k PolicyID, _ bool) bool {
+					_, ok := listed[message.Source][k]
+					return !ok
+				})
+				m.processMessageAndUpdateHandlers(ctx, message)
+				continue
+			}
+			listed[message.Source] = message.IDs
 
 			// Stop the handlers for policies that are no longer present.
 			m.handlersLock.Lock()
@@ -316,7 +333,7 @@ func (m *Manager) schedulePolicyRetry(ctx context.Context, source SourceName, po
 
 		select {
 		case <-ctx.Done():
-		case m.policyIDsCh <- IDMessage{IDs: map[PolicyID]bool{policyID: true}, Source: source}:
+		case m.policyIDsCh <- IDMessage{IDs: map[PolicyID]bool{policyID: true}, Source: source, Partial: true}:
 		}
 	}()
 }

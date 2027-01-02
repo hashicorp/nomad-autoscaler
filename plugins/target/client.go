@@ -33,7 +33,19 @@ func (p *pluginClient) Scale(action sdk.ScalingAction, config map[string]string)
 	if err != nil {
 		return err
 	}
-	_, err = p.client.Scale(p.doneCTX, &proto.ScaleRequest{Action: req, Config: config})
+	ctx := p.doneCTX
+	if timeoutString, ok := config[shared.PluginConfigKeyGRPCTimeout]; ok {
+		timeout, err := time.ParseDuration(timeoutString)
+		if err != nil {
+			return err
+		}
+
+		var cancel func()
+		ctx, cancel = context.WithTimeout(p.doneCTX, timeout)
+		defer cancel()
+	}
+
+	_, err = p.client.Scale(ctx, &proto.ScaleRequest{Action: req, Config: config})
 	if err != nil {
 		if s, ok := status.FromError(err); ok && s.Code() == codes.Aborted {
 			return sdk.NewTargetScalingNoOpError("%s", s.Message())
